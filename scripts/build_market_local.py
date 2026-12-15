@@ -68,4 +68,7 @@ for cu in cities:
 out = {"updated": latest, "zips": zips, "cities": cities}
 dest = Path(__file__).resolve().parent.parent / "market_local.json"
 dest.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
+# "updated" is the NEWEST area's date; a half-finished scrape hides behind it
+dates = [r.get("data_date") or "" for r in rows]
+print(f"areas current ({latest}): {sum(d == latest for d in dates)} of {len(dates)}")
 print(f"wrote {dest}  zips={len(zips)} cities={len(cities)} updated={latest} size={dest.stat().st_size//1024}KB")

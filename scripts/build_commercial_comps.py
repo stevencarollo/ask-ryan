@@ -88,6 +88,7 @@ LANDUSE_MAP = [
 # arm's-length + sanity rails: recorded intra-family transfers ($0/$1) and
 # per-SF absurdities must never reach a broker's medians
 MIN_PRICE = 50_000
+HIST_END = "2026-04-22"           # last deed in the 5-year history file
 PSF_LO, PSF_HI = 30, 3_000        # $/SF building
 PPU_LO, PPU_HI = 25_000, 2_000_000  # $/unit, multifamily
 
@@ -96,6 +97,8 @@ def classify(usedesc, land_use):
     for prefix, t in USEDESC_MAP:
         if usedesc and usedesc.startswith(prefix):
             return t
+    if land_use and land_use.startswith("@"):   # already published under this type
+        return land_use[1:]
     for frag, t in LANDUSE_MAP:
         if land_use and frag in land_use:
             return t
@@ -193,6 +196,25 @@ def load_gap(con, path):
     print(f"gap file: {len(out):,} usable sales, "
           f"{out['sd'].min()} .. {out['sd'].max()}")
     # attach Regrid attributes exactly like the history rows get
+    return with_parcels(con, out)
+
+
+def load_published():
+    """Post-history sales already on the site. The parcel file keeps only each
+    parcel's LATEST sale, so a resale erases the one before it - without this,
+    every refresh would quietly lose real comps."""
+    rows = []
+    for f in OUT_DIR.glob("*.json"):
+        for c in json.loads(f.read_text(encoding="utf-8"))["comps"]:
+            if c[0] > HIST_END:
+                rows.append({"ap": re.sub(r"[^0-9]", "", str(c[9]))[:10], "sd": c[0],
+                             "price": float(c[1]), "land_use": "@" + TYPES[c[6]],
+                             "sale_type": "reo" if "D" in c[12] else None,
+                             "h_addr": c[7] or None, "h_city": None, "h_zip": c[8] or None})
+    return _pd.DataFrame(rows)
+
+
+def with_parcels(con, out):
     con.register("gap", out)
     return con.execute(f"""
       WITH r AS (
@@ -227,6 +249,12 @@ def main():
         g = load_gap(con, gp)
         g["sd"] = g["sd"].astype(str)
         df = pd.concat([df, g], ignore_index=True)
+    pub = load_published()
+    if len(pub):
+        carried = with_parcels(con, pub)
+        carried["sd"] = carried["sd"].astype(str)
+        df = _pd.concat([df, carried], ignore_index=True)
+        print(f"carried {len(pub):,} already-published sales")
     print(f"loaded {len(df):,} priced sales (>= ${MIN_PRICE:,})")
 
     df["type"] = [classify(u, l) for u, l in zip(df["usedesc"], df["land_use"])]
@@ -235,7 +263,19 @@ def main():
     # the gap rows carry strings, and Timestamp('2026-07-06') != '2026-07-06' -
     # the same deed from both sources would otherwise survive as two comps
     df["sd"] = df["sd"].astype(str).str[:10]
+    # the parcel-file copy of a deed has no sale type; keep the REO/distressed
+    # label from whichever source had it, or foreclosures leak into medians
+    if "sale_type" in df.columns:
+        df["sale_type"] = df.groupby(["ap", "sd"])["sale_type"].transform("first")
     df = df.drop_duplicates(subset=["ap", "sd"], keep="first")
+    # A later non-sale recording can carry the old price forward with a new
+    # date. The same parcel at the same price inside 18 months is one sale.
+    df = df.sort_values(["ap", "sd"]).reset_index(drop=True)
+    days = pd_to_dt(df["sd"]).diff().dt.days
+    repeat = ((df["ap"] == df["ap"].shift()) & (days <= 548)
+              & ((df["price"] - df["price"].shift()).abs() <= 0.001 * df["price"]))
+    print(f"same sale recorded twice, later copy dropped: {int(repeat.sum()):,}")
+    df = df[~repeat].copy()
     print(f"commercial universe: {len(df):,} sales")
 
     # building SF: assessor area first, recorded-area fallback
@@ -309,6 +349,14 @@ def main():
         print(rep.round(0).to_string())
         print(df.groupby("yr")["price"].count().to_string())
         return
+
+    # never replace the live set with a smaller or older one
+    if INDEX.exists():
+        live = json.loads(INDEX.read_text(encoding="utf-8"))
+        live_n = sum(c["n"] for c in live["cities"])
+        if len(df) < 0.99 * live_n or latest < live["coverage"]["to"]:
+            sys.exit(f"REFUSED: {len(df):,} sales thru {latest} vs live {live_n:,} "
+                     f"thru {live['coverage']['to']} - comps left as they were")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     tidx = {t: i for i, t in enumerate(TYPES)}
