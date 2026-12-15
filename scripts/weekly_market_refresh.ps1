@@ -22,8 +22,15 @@ Set-Location $FI
 Say 'scraping Altos -> Supabase...'
 # A momentary Supabase outage kills the whole scrape (2026-12-14: died at 250 of
 # 635 areas), so give it three tries before settling for what is already stored.
+# Every cascade launch force-closes all node.exe processes, which cut this scrape
+# off twice on 2026-12-15 - so run it from a copy of node under its own name.
+$Node = Join-Path $FI 'node_modules\.altos\altos_scraper.exe'
+if (-not (Test-Path $Node)) {
+    New-Item -ItemType Directory -Force (Split-Path $Node) | Out-Null
+    Copy-Item (Get-Command node.exe).Source $Node
+}
 foreach ($try in 1..3) {
-    npx tsx scripts/scrape-altos.ts 2>&1 | Select-Object -Last 5 | ForEach-Object { Say "  $_" }
+    & $Node --import tsx scripts/scrape-altos.ts 2>&1 | Select-Object -Last 5 | ForEach-Object { Say "  $_" }
     $scrape = $LASTEXITCODE
     if ($scrape -eq 0) { break }
     Say "WARN: scrape attempt $try of 3 exited $scrape"
